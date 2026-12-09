@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>TOPIK 단어</title>
+<meta name="description" content="Spaced-repetition TOPIK II vocabulary trainer with hanja word maps and Korean audio.">
+<meta name="theme-color" content="#F4F1E8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131917" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="TOPIK 단어">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=IBM+Plex+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400;500&display=swap">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="view"></main>
+<nav id="tabs">
+  <button data-act="tab" data-v="home"><span class="ic">試</span>오늘</button>
+  <button data-act="tab" data-v="words"><span class="ic">語</span>낱말</button>
+  <button data-act="tab" data-v="hanja"><span class="ic">字</span>한자</button>
+  <button data-act="tab" data-v="settings"><span class="ic">設</span>설정</button>
+</nav>
+<div id="session" hidden></div>
+<div id="sheet" hidden></div>
+<div id="toast" role="status"></div>
+<script src="hanja.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
