@@ -277,7 +277,7 @@ textarea{width:100%;min-height:120px;border-radius:8px;border:1px solid var(--ru
 
 /* handwriting pad */
 .pad-wrap{margin-top:14px;background:var(--card);border:1px solid var(--rule);border-radius:8px;padding:10px}
-#pad{display:block;width:100%;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;cursor:crosshair}
+#pad{display:block;margin:0 auto;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;cursor:crosshair}
 .pad-tools{display:flex;align-items:center;gap:6px;margin-top:6px}
 .pad-tools span{margin-right:auto}
 .subrow .btn{height:46px;padding:0 22px}

@@ -1,5 +1,5 @@
 // Network-first service worker: always tries for the latest version, falls back to cache offline.
-const V = 'topik-vocab-v9';
+const V = 'topik-vocab-v10';
 const AUDIO = 'topik-audio-1'; // recorded clips: kept across app updates
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'hanja.js', 'words.csv', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));

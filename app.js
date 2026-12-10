@@ -867,12 +867,15 @@ const PAD = { pen: false };
 function padInit() {
   const cv = $('#pad'); if (!cv) return;
   const a = sess.cur; a.strokes = a.strokes || [];
-  const n = Math.max(2, [...BY[a.k].k].length), W = cv.clientWidth;
-  const cell = Math.min(W / n, IS_TABLET ? 190 : 120), H = Math.round(cell), dpr = devicePixelRatio || 1;
-  cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px';
+  // the canvas is exactly the row of squares, so ink can't land outside them
+  const wrap = cv.parentElement, ws = getComputedStyle(wrap);
+  const avail = wrap.clientWidth - parseFloat(ws.paddingLeft) - parseFloat(ws.paddingRight);
+  const n = Math.max(2, [...BY[a.k].k].length);
+  const cell = Math.floor(Math.min(avail / n, IS_TABLET ? 230 : 130)), W = n * cell, H = cell, dpr = devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
   const g = cv.getContext('2d'); g.scale(dpr, dpr);
   const css = getComputedStyle(document.documentElement), col = v => css.getPropertyValue(v).trim();
-  const x0 = (W - n * cell) / 2;
+  const x0 = 0;
   const draw = () => {
     g.clearRect(0, 0, W, H);
     for (let i = 0; i < n; i++) {
