@@ -9,10 +9,12 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const isHan = ch => /[㐀-鿿豈-﫿]/.test(ch);
 
+// iPad (incl. iPadOS that reports itself as a Mac) or other large touch screen → handwriting quiz on by default
+const IS_TABLET = navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) >= 700;
 const DEFAULTS = {
   examDate: '2027-01-10', newPerDay: 60, batch: 10, followPlan: true, rate: 0.9, voice: '',
   autoplay: true, speakMeaning: false, examMode: true, mapHide: false,
-  modes: { flash: true, mc: true, listen: true, type: true, cloze: true },
+  modes: { flash: true, mc: true, listen: true, type: true, cloze: true, hand: IS_TABLET },
 };
 const MODE_LABEL = {
   flash: ['낱말 카드', 'Flashcard: Korean → recall meaning, grade yourself'],
@@ -20,6 +22,7 @@ const MODE_LABEL = {
   listen: ['듣기', 'Listening: hear the word → pick the meaning'],
   type: ['쓰기', 'Recall: meaning → type the Korean word'],
   cloze: ['빈칸 채우기', 'Sentence: fill the blank in an example sentence'],
+  hand: ['손글씨', 'Handwriting: meaning → write the Korean with Apple Pencil (or a finger), then check yourself'],
 };
 const ST = {
   new: ['처음', 'New · not studied yet'],
@@ -91,7 +94,17 @@ function buildWords() {
   };
   DECK.map(rowToWord).sort((a, b) => (a.order || 1e9) - (b.order || 1e9)).forEach(w => add(w, false));
   S.custom.forEach(w => add({ ...w, e: bracketTarget(w.k, w.e) }, true));
+  // recorded clips (tools/gen_audio.py): audio/w|c|e/<order>.mp3 for each deck word, collocation, example
+  CLIP = {};
+  WORDS.forEach(w => {
+    if (w.custom || !w.order) return;
+    const put = (t, kind) => { t = cleanTTS(t); if (t && !CLIP[t]) CLIP[t] = `audio/${kind}/${w.order}.mp3`; };
+    put(w.k, 'w'); put(w.col, 'c'); put(w.e, 'e');
+  });
 }
+let CLIP = {};
+const cleanTTS = t => String(t || '').replace(/[\[\]]/g, '').trim();
+const AUDIO_CACHE = 'topik-audio-1';
 // Korean syllable helpers, so 理 reads as 리 in 관리 but 이 in 이유 (두음법칙)
 const SB = 0xAC00;
 const syl = s => { const c = s.charCodeAt(0) - SB; return c < 0 || c > 11171 ? null : { i: Math.floor(c / 588), rest: c % 588 }; };
@@ -252,20 +265,59 @@ function pickVoice(lang) {
   if (lang.startsWith('ko')) { const vs = koVoices(); return vs.find(v => v.voiceURI === S.settings.voice) || bestKo(); }
   return TTS.voices.find(v => /^en[-_]US/i.test(v.lang)) || TTS.voices.find(v => /^en/i.test(v.lang));
 }
-function speak(text, lang = 'ko-KR', queue = false) {
+// Phones are picky: iOS drops an utterance spoken right after cancel(), Chrome on Android can get stuck "paused",
+// and both may garbage-collect an utterance mid-sentence unless something keeps a reference to it.
+TTS.live = [];
+function speakDevice(text, lang = 'ko-KR', queue = false) {
   if (!TTS.ok || !text) return;
-  if (!queue) speechSynthesis.cancel();
+  if (!TTS.voices.length) loadVoices();
   const u = new SpeechSynthesisUtterance(String(text).replace(/[\[\]]/g, ''));
   u.lang = lang; const v = pickVoice(lang); if (v) u.voice = v;
   u.rate = lang.startsWith('ko') ? S.settings.rate : 1;
-  speechSynthesis.speak(u);
+  u.onend = u.onerror = () => { TTS.live = TTS.live.filter(x => x !== u); };
+  TTS.live.push(u); if (TTS.live.length > 6) TTS.live.splice(0, TTS.live.length - 6);
+  const busy = speechSynthesis.speaking || speechSynthesis.pending;
+  if (!queue && busy) { speechSynthesis.cancel(); setTimeout(() => { speechSynthesis.resume(); speechSynthesis.speak(u); }, 80); return; }
+  speechSynthesis.resume(); speechSynthesis.speak(u);
 }
+// iOS only allows speech that starts inside a tap; speak one silent utterance on the first touch to unlock it
+// Recorded neural-voice clips first (same on every phone); the device voice is only a fallback (e.g. your own added words)
+const PLAYER = new Audio(); PLAYER.preload = 'auto';
+let afterClip = null, unlocking = false;
+PLAYER.addEventListener('ended', () => { const f = afterClip; afterClip = null; if (f) f(); });
+function stopAudio() {
+  unlocking = false; afterClip = null; PLAYER.pause();
+  if (TTS.ok && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
+}
+function speak(text, lang = 'ko-KR', queue = false) {
+  const t = cleanTTS(text); if (!t) return;
+  const url = lang.startsWith('ko') ? CLIP[t] : null;
+  const clipBusy = !PLAYER.paused && !PLAYER.ended && !unlocking;
+  if (queue && clipBusy) { afterClip = () => speak(t, lang); return; }
+  if (!url) { if (!queue) { afterClip = null; PLAYER.pause(); } speakDevice(t, lang, queue); return; }
+  stopAudio();
+  PLAYER.muted = false; PLAYER.src = url;
+  PLAYER.playbackRate = Math.min(1.6, Math.max(0.5, S.settings.rate / 0.9));
+  PLAYER.play().catch(() => speakDevice(t, lang));
+}
+// iOS only allows sound that starts inside a tap: on the first touch, silently start both audio paths to unlock them
+function unlockTTS() {
+  if (TTS.unlocked) return; TTS.unlocked = true;
+  if (TTS.ok) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; TTS.live.push(u); speechSynthesis.speak(u); }
+  if (PLAYER.paused && !PLAYER.src) {
+    unlocking = true; PLAYER.muted = true; PLAYER.src = 'audio/w/1.mp3';
+    PLAYER.play().then(() => { if (unlocking) { PLAYER.pause(); unlocking = false; } PLAYER.muted = false; })
+      .catch(() => { unlocking = false; PLAYER.muted = false; });
+  }
+}
+['touchend', 'click'].forEach(ev => document.addEventListener(ev, unlockTTS, { capture: true, passive: true }));
 function sayWord(k, meaning = false) { const w = BY[k]; speak(w.k); if (meaning && S.settings.speakMeaning) speak(w.m, 'en-US', true); }
 
 /* ---------- small UI helpers ---------- */
 let toastT;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2200); }
-const sayBtn = (text, label = '🔊') => `<button class="say" data-act="say" data-v="${esc(text)}" aria-label="Play audio">${label}</button>`;
+const SPK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z" fill="currentColor"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const sayBtn = text => `<button class="say" data-act="say" data-v="${esc(text)}" aria-label="Play audio">${SPK}</button>`;
 const exHTML = e => esc(e).replace(/\[(.+?)\]/, '<mark>$1</mark>');
 const posName = p => ({ n: 'noun', v: 'verb', adj: 'adjective', adv: 'adverb', '명': 'noun', '동': 'verb', '형': 'adjective', '부': 'adverb', '관': 'determiner', '감': 'interjection', '대': 'pronoun', '수': 'numeral' }[p] || p || '');
 const pill = k => { const s = status(k); return `<span class="pill bg-${s}">${ST[s][0]}</span>`; };
@@ -295,7 +347,7 @@ function wordHTML(k, compact = false) {
     <div class="wd-mean">${esc(w.m)}${w.p ? `<small>${esc(posName(w.p))}</small>` : ''}</div>
     ${w.col ? `<div class="col"><span>자주 쓰는 말</span> <b>${esc(w.col)}</b> ${sayBtn(w.col)}</div>` : ''}
     ${!compact && (w.cat || w.date || w.grade) ? `<div class="meta">${[w.cat, w.grade && w.grade !== 'Not in source' ? 'NIKL ' + w.grade : '', w.date ? 'plan: ' + fmtShort(w.date) : ''].filter(Boolean).map(esc).join(' · ')}</div>` : ''}`;
-  if (w.e) h += `<div class="ex"><div class="exk">${exHTML(w.e)}</div>${w.t ? `<div class="exe">${esc(w.t)}</div>` : ''}<button class="say" data-act="sayEx" data-v="${esc(k)}" aria-label="Play sentence">🔊</button></div>`;
+  if (w.e) h += `<div class="ex"><div class="exk">${exHTML(w.e)}</div>${w.t ? `<div class="exe">${esc(w.t)}</div>` : ''}<button class="say" data-act="sayEx" data-v="${esc(k)}" aria-label="Play sentence">${SPK}</button></div>`;
   if (w.h && [...w.h].some(isHan)) h += `<div class="sec">한자 풀이<small>Hanja · tap to open</small></div><div class="hb">${hanjaBreakdown(k)}</div>`;
   if (relShown.length) h += `<div class="sec">같은 한자 낱말<small>Related words</small></div><div class="rel">${relShown.map(o => `<button data-act="word" data-v="${esc(o)}"><span class="dot bg-${status(o)}"></span> ${esc(o)} <small>${esc(BY[o].m)}</small></button>`).join('')}</div>`;
   if (!compact) {
@@ -451,9 +503,8 @@ function renderHanjaGrid() {
 function openMap(ch) {
   if (sess) { // during a study session, show the web in a sheet on top
     const sh = $('#sheet');
-    sh.innerHTML = `<div class="panel" role="dialog" aria-modal="true"><div class="grab"></div>${mapHTML(ch, true)}
-      <button class="btn block" data-act="closeSheet" style="margin-top:16px">Back to quiz</button></div>`;
-    sh.hidden = false; sh.querySelector('.panel').scrollTop = 0; return;
+    openSheet(`${mapHTML(ch, true)}<button class="btn block" data-act="closeSheet" style="margin-top:16px">Back to quiz</button>`);
+    return;
   }
   if (view === 'map') { if (mapStack[mapStack.length - 1] !== ch) mapStack.push(ch); }
   else mapStack = [ch];
@@ -543,14 +594,17 @@ function renderSettings() {
     ${Object.entries(MODE_LABEL).map(([m, [a, b]]) => `<div class="set"><label>${a}<small>${b}</small></label><input type="checkbox" data-mode="${m}" ${s.modes[m] ? 'checked' : ''}></div>`).join('')}
   </section>
   <section class="card"><h3>소리<span class="en">Audio</span></h3>
-    ${!TTS.ok ? '<p class="muted small">This browser has no speech synthesis.</p>' : `
-    <div class="set"><label>Korean voice<small>${kv.length ? kv.length + ' Korean voice(s) on this device' : 'No Korean voice found — see tip below'}</small></label>
-      <select data-set="voice"><option value="">Auto (best: ${esc(bestKo()?.name || '—')})</option>${kv.slice().sort((a, b) => voiceScore(b) - voiceScore(a)).map(v => `<option value="${esc(v.voiceURI)}" ${v.voiceURI === s.voice ? 'selected' : ''}>${voiceScore(v) >= 3 ? '★ ' : ''}${esc(v.name)}</option>`).join('')}</select></div>
-    ${kv.length && voiceScore(bestKo()) < 3 ? `<p class="tipbox">✦ Your best Korean voice here is a basic one, which is why it sounds robotic. See the free upgrade below; it makes a huge difference.</p>` : ''}
+    <p class="muted small" style="margin:0 0 6px">Every deck word, collocation and example sentence has a recorded natural Korean voice (Microsoft SunHi). The device voice below is only used for words you add yourself.</p>
     <div class="set"><label>Speed <small>${s.rate.toFixed(2)}×</small></label><input type="range" min="0.5" max="1.3" step="0.05" data-set="rate" value="${s.rate}"></div>
     <div class="set"><label>Auto-play word audio</label><input type="checkbox" data-set="autoplay" ${s.autoplay ? 'checked' : ''}></div>
-    <div class="set"><label>Also read the English meaning<small>After an answer is revealed</small></label><input type="checkbox" data-set="speakMeaning" ${s.speakMeaning ? 'checked' : ''}></div>
-    <div class="row-btns" style="margin-top:8px"><button class="btn sm" data-act="say" data-v="안녕하세요. 토픽 시험 화이팅!">▶ Test voice</button></div>
+    <div class="set"><label>Also read the English meaning<small>After an answer is revealed (device voice)</small></label><input type="checkbox" data-set="speakMeaning" ${s.speakMeaning ? 'checked' : ''}></div>
+    <div class="set"><label>Offline audio<small id="audioSaved">Clips are saved as you play them. Save all ~40 MB now for studying without internet.</small></label><button class="btn sm" data-act="saveAudio">Save all</button></div>
+    <div class="row-btns" style="margin-top:8px"><button class="btn sm" data-act="say" data-v="${esc(WORDS[0] ? WORDS[0].e : '')}">▶ Test recorded voice</button></div>
+    ${!TTS.ok ? '' : `
+    <div class="sec" style="margin-top:18px">기기 음성<small>Device voice · your own words</small></div>
+    <div class="set"><label>Korean voice<small>${kv.length ? kv.length + ' Korean voice(s) on this device' : 'No Korean voice found — see tip below'}</small></label>
+      <select data-set="voice"><option value="">Auto (best: ${esc(bestKo()?.name || '—')})</option>${kv.slice().sort((a, b) => voiceScore(b) - voiceScore(a)).map(v => `<option value="${esc(v.voiceURI)}" ${v.voiceURI === s.voice ? 'selected' : ''}>${voiceScore(v) >= 3 ? '★ ' : ''}${esc(v.name)}</option>`).join('')}</select></div>
+    <div class="row-btns" style="margin-top:8px"><button class="btn sm" data-act="sayDevice" data-v="안녕하세요. 토픽 시험 화이팅!">▶ Test device voice</button></div>
     <div class="muted small voice-help"><b>Free better voices:</b>
       <p>📱 <b>iPhone/iPad:</b> Settings → Accessibility → Spoken Content → Voices → Korean → download <b>Yuna (Premium)</b> or <b>Yuna (Enhanced)</b>, then reopen the app.</p>
       <p>🤖 <b>Android:</b> Settings → Text-to-speech → Google Speech Services → Install voice data → 한국어, pick a high-quality voice.</p>
@@ -573,15 +627,49 @@ function renderSettings() {
 }
 
 /* ---------- word sheet ---------- */
-function openWord(k) {
+// Close it with: the × at the top, tapping outside, swiping down, or the phone's back button / back swipe.
+function openSheet(inner) {
   const sh = $('#sheet');
-  sh.innerHTML = `<div class="panel" role="dialog" aria-modal="true"><div class="grab"></div>${wordHTML(k)}
-    <button class="btn block" data-act="closeSheet" style="margin-top:16px">Close</button></div>`;
-  sh.hidden = false; sh.dataset.k = k;
+  sh.innerHTML = `<div class="panel" role="dialog" aria-modal="true"><div class="sheet-bar"><div class="grab"></div>
+    <button class="sheet-x" data-act="closeSheet" aria-label="Close">×</button></div>${inner}</div>`;
+  if (sh.hidden) { sh.hidden = false; history.pushState({ sheet: 1 }, ''); }
+  sh.querySelector('.panel').scrollTop = 0;
+  document.body.classList.add('locked');
+}
+function openWord(k) {
+  openSheet(`${wordHTML(k)}<button class="btn block" data-act="closeSheet" style="margin-top:16px">닫기 · Close</button>`);
+  $('#sheet').dataset.k = k;
   if (S.settings.autoplay) sayWord(k);
 }
-function closeSheet() { $('#sheet').hidden = true; }
+function hideSheet() { const sh = $('#sheet'); sh.hidden = true; sh.innerHTML = ''; document.body.classList.remove('locked'); }
+function closeSheet() {
+  if ($('#sheet').hidden) return;
+  hideSheet();
+  if (history.state && history.state.sheet) history.back();
+}
+window.addEventListener('popstate', () => { if (!$('#sheet').hidden) hideSheet(); });
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+// swipe the sheet down (from its top, or anywhere while it is scrolled to the top) to close
+(() => {
+  let y0 = null, dy = 0, panel = null;
+  const sh = $('#sheet');
+  sh.addEventListener('touchstart', e => {
+    panel = sh.querySelector('.panel'); if (!panel) return;
+    const fromBar = e.target.closest('.sheet-bar');
+    y0 = (fromBar || panel.scrollTop <= 0) ? e.touches[0].clientY : null; dy = 0;
+  }, { passive: true });
+  sh.addEventListener('touchmove', e => {
+    if (y0 == null || !panel) return;
+    dy = e.touches[0].clientY - y0;
+    if (dy > 0) { panel.style.transition = 'none'; panel.style.transform = `translateY(${dy}px)`; }
+  }, { passive: true });
+  sh.addEventListener('touchend', () => {
+    if (y0 == null || !panel) return;
+    panel.style.transition = 'transform .2s'; 
+    if (dy > 90) closeSheet(); else panel.style.transform = '';
+    y0 = null;
+  });
+})();
 
 /* ---------- study sessions ---------- */
 let sess = null;
@@ -622,7 +710,7 @@ function begin({ intro, queue }) {
 }
 function quit() {
   sess = null; $('#session').hidden = true; document.body.style.overflow = '';
-  if (TTS.ok) speechSynthesis.cancel(); render();
+  stopAudio(); render();
 }
 function sessTop(label) {
   const tot = sess.done + sess.queue.length + (sess.cur ? 1 : 0) + (sess.intro.length - sess.ii);
@@ -653,9 +741,9 @@ function pickMode(k) {
   const c = getCard(k), m = S.settings.modes, w = BY[k];
   let pool;
   if (c.state === 'learning' && c.reps === 0) pool = ['mc', 'mc', 'flash'];
-  else if (c.state !== 'review') pool = ['mc', 'type', 'type', 'listen', 'cloze'];
-  else pool = ['flash', 'mc', 'listen', 'type', 'type', 'cloze', 'cloze'];
-  pool = pool.filter(x => m[x] && (x !== 'listen' || hasKo()) && (x !== 'cloze' || /\[.+?\]/.test(w.e)));
+  else if (c.state !== 'review') pool = ['mc', 'type', 'type', 'listen', 'cloze', 'hand', 'hand'];
+  else pool = ['flash', 'mc', 'listen', 'type', 'type', 'cloze', 'cloze', 'hand', 'hand'];
+  pool = pool.filter(x => m[x] && (x !== 'listen' || CLIP[w.k] || hasKo()) && (x !== 'cloze' || /\[.+?\]/.test(w.e)));
   if (!pool.length) pool = ['flash'];
   const alt = pool.filter(x => x !== sess.last);
   const mode = (alt.length ? alt : pool)[Math.random() * (alt.length || pool.length) | 0];
@@ -697,7 +785,7 @@ function renderQuestion() {
   } else if (mode === 'mc' || mode === 'listen') {
     body = mode === 'mc'
       ? `<div class="prompt"><div class="pk">${esc(w.k)}</div><div>${sayBtn(w.k)}</div></div>`
-      : `<div class="prompt"><button class="listen-btn" data-act="say" data-v="${esc(w.k)}" aria-label="Play word">🔊</button>
+      : `<div class="prompt"><button class="listen-btn" data-act="say" data-v="${esc(w.k)}" aria-label="Play word">${SPK}</button>
          <div class="pt">${answered ? esc(w.k) : 'Listen and choose the meaning'}</div></div>`;
     body += `<div class="opts">${sess.cur.opts.map((o, i) => {
       let cls = ''; if (answered) { if (o === k) cls = 'right'; else if (o === sess.cur.picked) cls = 'wrong'; }
@@ -707,6 +795,12 @@ function renderQuestion() {
     const hint = sess.cur.hint ? `${w.h ? esc(w.h) + ' · ' : ''}${[...w.k].map((ch, i) => i < sess.cur.hint - 1 ? ch : '○').join('')}` : '';
     body = `<div class="prompt"><div class="pm">${esc(w.m)}</div><div class="pt">${esc(posName(w.p))}</div><div class="hint">${hint}</div></div>`;
     body += answerBox();
+  } else if (mode === 'hand') {
+    body = `<div class="prompt"><div class="pm">${esc(w.m)}</div><div class="pt">${esc(posName(w.p))}${answered ? '' : ' · 한국어로 써 보세요'}</div></div>
+      <div class="pad-wrap"><canvas id="pad" aria-label="Writing pad"></canvas>
+        <div class="pad-tools"><span class="muted small">${answered ? '정답과 비교해 보세요 · compare with the answer' : ''}</span>
+          <button class="link" data-act="padUndo">되돌리기</button><button class="link" data-act="padClear">지우기</button></div></div>`;
+    if (!answered) body += `<div class="subrow"><button class="link" type="button" data-act="dunno">모르겠어요</button><button class="btn primary" data-act="show">정답 확인</button></div>`;
   } else if (mode === 'cloze') {
     const b = (w.e.match(/\[(.+?)\]/) || [])[1] || '';
     const filled = answered ? `<mark>${esc(b)}</mark>` : `<span class="blank">${sess.cur.hint ? esc([...b][0]) + '…' : '?'}</span>`;
@@ -726,7 +820,8 @@ function renderQuestion() {
   $('#session').innerHTML = `${sessTop(`${sess.done + 1} / ${sess.done + 1 + sess.queue.length}`)}<div class="s-body">
     <div class="qlabel">${title}<span class="tag bg-${st}">${ST[st][0]}</span></div>${body}${after}</div>`;
   const inp = $('#ans');
-  if (inp && !answered) { inp.focus({ preventScroll: true }); }
+  if (inp && !answered && !IS_TABLET) { inp.focus({ preventScroll: true }); }
+  if (mode === 'hand') padInit();
   if (!answered) {
     if (mode === 'listen') speak(w.k);
     else if ((mode === 'mc' || mode === 'flash') && S.settings.autoplay) speak(w.k);
@@ -736,13 +831,13 @@ function answerBox() {
   const a = sess.cur;
   const cls = a.answered ? (a.correct ? 'right' : 'wrong') : '';
   return `<form class="ans" id="ansform" autocomplete="off"><input id="ans" lang="ko" autocapitalize="off" autocorrect="off" spellcheck="false"
-      placeholder="한국어로 입력" value="${esc(a.typed || '')}" class="${cls}" ${a.answered ? 'readonly' : ''}>
+      placeholder="${IS_TABLET ? '한국어로 입력 · or write here with Apple Pencil' : '한국어로 입력'}" value="${esc(a.typed || '')}" class="${cls}" ${a.answered ? 'readonly' : ''}>
       ${a.answered ? '' : '<button class="btn dark" type="submit" style="height:54px">Check</button>'}</form>
     ${a.answered ? '' : `<div class="subrow"><button class="link" type="button" data-act="hint">Hint</button><button class="link" type="button" data-act="dunno">I don't know</button></div>`}`;
 }
 function rateButtons() {
   const { k, correct, mode } = sess.cur;
-  if (mode === 'flash' && correct === null) {
+  if ((mode === 'flash' || mode === 'hand') && correct === null) {
     return `<div class="rate r4">${[[1, '다시'], [2, '어려움'], [3, '좋음'], [4, '쉬움']].map(([r, l]) => `<button class="r-${r}" data-act="rate" data-v="${r}">${l}<small>${preview(k, r)}</small></button>`).join('')}</div>`;
   }
   if (correct) {
@@ -765,17 +860,58 @@ function submitTyped() {
 const pick = a => a[Math.random() * a.length | 0];
 const CHEERS = ['정답', '맞았어요', '잘했어요', '훌륭해요'];
 const COMFORTS = ['오답', '아쉬워요', '다시 봐요'];
-function sparkle(el) {
-  if (!el || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const r = el.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  for (let i = 0; i < 10; i++) {
-    const s = document.createElement('span'); s.className = 'spark'; s.textContent = pick(['✦', '✧', '♡', '●', '○']);
-    const ang = Math.random() * Math.PI * 2, d = 50 + Math.random() * 70;
-    s.style.left = cx + 'px'; s.style.top = cy + 'px';
-    s.style.setProperty('--dx', Math.cos(ang) * d + 'px'); s.style.setProperty('--dy', Math.sin(ang) * d + 'px');
-    s.style.color = pick(['#FFE066', '#5FD0CF', '#FF7E67', '#4AA6F0']);
-    document.body.appendChild(s); setTimeout(() => s.remove(), 900);
-  }
+/* ---------- handwriting pad (Apple Pencil / finger) ----------
+   Grid of 원고지 squares, one per syllable. Once a pen has been used, finger/palm touches are ignored.
+   After "정답 확인" the correct syllables appear faintly inside the squares behind your strokes. */
+const PAD = { pen: false };
+function padInit() {
+  const cv = $('#pad'); if (!cv) return;
+  const a = sess.cur; a.strokes = a.strokes || [];
+  const n = Math.max(2, [...BY[a.k].k].length), W = cv.clientWidth;
+  const cell = Math.min(W / n, IS_TABLET ? 190 : 120), H = Math.round(cell), dpr = devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px';
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  const css = getComputedStyle(document.documentElement), col = v => css.getPropertyValue(v).trim();
+  const x0 = (W - n * cell) / 2;
+  const draw = () => {
+    g.clearRect(0, 0, W, H);
+    for (let i = 0; i < n; i++) {
+      const x = x0 + i * cell;
+      g.strokeStyle = col('--rule'); g.lineWidth = 1; g.setLineDash([]); g.strokeRect(x + .5, .5, cell - 1, H - 1);
+      g.strokeStyle = col('--line'); g.setLineDash([4, 5]);
+      g.beginPath(); g.moveTo(x + cell / 2, 4); g.lineTo(x + cell / 2, H - 4); g.moveTo(x + 4, H / 2); g.lineTo(x + cell - 4, H / 2); g.stroke();
+    }
+    g.setLineDash([]);
+    if (a.answered) {
+      g.fillStyle = col('--mark'); g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.font = `700 ${Math.round(cell * .74)}px ${col('--ko')}`;
+      [...BY[a.k].k].forEach((ch, i) => g.fillText(ch, x0 + (i + .5) * cell, H / 2 + cell * .04));
+    }
+    g.strokeStyle = col('--ink'); g.lineCap = g.lineJoin = 'round';
+    g.fillStyle = col('--ink');
+    for (const st of a.strokes) if (st.length === 1) { g.beginPath(); g.arc(st[0][0], st[0][1], Math.max(2, cell / 50), 0, 7); g.fill(); }
+    for (const st of a.strokes) for (let i = 1; i < st.length; i++) {
+      const [px, py] = st[i - 1], [x, y, p] = st[i];
+      g.lineWidth = st.pen ? 1.5 + p * Math.max(3, cell / 28) : Math.max(3, cell / 30);
+      g.beginPath(); g.moveTo(px, py); g.lineTo(x, y); g.stroke();
+    }
+  };
+  let cur = null;
+  const pt = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top, e.pressure || .5]; };
+  cv.onpointerdown = e => {
+    if (e.pointerType === 'pen') PAD.pen = true;
+    else if (PAD.pen && e.pointerType === 'touch') return; // palm rejection once a pencil is in use
+    e.preventDefault(); try { cv.setPointerCapture(e.pointerId); } catch (err) { }
+    cur = [pt(e)]; cur.pen = e.pointerType === 'pen'; cur.id = e.pointerId; a.strokes.push(cur); draw();
+  };
+  cv.onpointermove = e => {
+    if (!cur || e.pointerId !== cur.id) return;
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    for (const ev of (evs.length ? evs : [e])) cur.push(pt(ev));
+    draw();
+  };
+  cv.onpointerup = cv.onpointercancel = e => { if (cur && e.pointerId === cur.id) cur = null; };
+  PAD.draw = draw; draw();
 }
 function answer(ok) {
   const a = sess.cur; a.answered = true; a.correct = ok;
@@ -821,6 +957,20 @@ const A = {
   map: v => openMap(v),
   mapBack: () => { mapStack.pop(); if (mapStack.length) render(); else go('hanja'); },
   say: v => speak(v),
+  sayDevice: v => { stopAudio(); speakDevice(v); },
+  saveAudio: async (v, btn) => {
+    if (!('caches' in window)) return toast('This browser cannot save audio offline');
+    const urls = [...new Set(Object.values(CLIP))], c = await caches.open(AUDIO_CACHE);
+    const have = new Set((await c.keys()).map(r => new URL(r.url).pathname.replace(/^.*\/audio\//, 'audio/')));
+    const todo = urls.filter(u => !have.has(u)); let done = urls.length - todo.length, failed = 0;
+    btn.disabled = true; const lbl = $('#audioSaved');
+    for (let i = 0; i < todo.length; i += 12) {
+      await Promise.all(todo.slice(i, i + 12).map(u => c.add(u).then(() => done++, () => failed++)));
+      if (lbl) lbl.textContent = `Saving… ${done}/${urls.length}`;
+    }
+    btn.disabled = false;
+    if (lbl) lbl.textContent = failed ? `${done}/${urls.length} saved, ${failed} failed. Tap again to retry.` : `All ${urls.length} clips saved for offline.`;
+  },
   sayEx: v => speak(BY[v].e),
   filterWords: v => { wFilter = v; wQuery = ''; go('words'); },
   wf: v => { wFilter = v; renderWords(); },
@@ -830,6 +980,8 @@ const A = {
   introNext: () => { introduce(sess.intro[sess.ii]); sess.ii++; renderSession(); },
   show: () => { sess.cur.answered = true; renderQuestion(); sayWord(sess.cur.k, true); },
   pick: v => { const a = sess.cur; if (a.answered) return; a.picked = a.opts[+v]; answer(a.picked === a.k); },
+  padUndo: () => { sess?.cur?.strokes?.pop(); PAD.draw?.(); },
+  padClear: () => { if (sess?.cur) sess.cur.strokes = []; PAD.draw?.(); },
   hint: () => { const a = sess.cur; a.hint = (a.hint || 0) + 1; a.typed = $('#ans')?.value || ''; renderQuestion(); },
   dunno: () => { sess.cur.typed = $('#ans')?.value || ''; answer(false); },
   rate: v => rate(+v),
@@ -889,7 +1041,7 @@ document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;
   const a = sess.cur;
   if (!a.answered && (a.mode === 'mc' || a.mode === 'listen') && /^[1-4]$/.test(e.key)) A.pick(+e.key - 1);
-  else if (!a.answered && a.mode === 'flash' && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); A.show(); }
+  else if (!a.answered && (a.mode === 'flash' || a.mode === 'hand') && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); A.show(); }
   else if (a.answered && /^[1-4]$/.test(e.key)) rate(+e.key);
   else if (a.answered && e.key === 'Enter') rate(a.correct === false ? 1 : 3);
 });
@@ -901,3 +1053,4 @@ fetch('words.csv').then(r => { if (!r.ok) throw new Error(r.status); return r.te
   .catch(() => { toast('Could not load words.csv'); })
   .finally(() => { buildWords(); go('home'); });
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
+window.addEventListener('resize', () => { if (sess && sess.cur && sess.cur.mode === 'hand' && $('#pad')) padInit(); });
