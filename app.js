@@ -2,7 +2,7 @@
 /* =========================================================
    TOPIK 단어 — spaced-repetition vocab trainer (offline PWA)
    ========================================================= */
-const KEY = 'topik-vocab-v1';
+const KEY = 'topik-vocab-v11';
 const MIN = 60e3, HOUR = 36e5, DAY = 864e5;
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
