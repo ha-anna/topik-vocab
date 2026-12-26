@@ -161,6 +161,9 @@ function todayLog() { return S.log[dayKey()] = S.log[dayKey()] || { r: 0, ok: 0,
 /* ---------- SRS (Anki-style SM-2 with learning steps) ---------- */
 const STEPS = [1, 10];      // learning steps, minutes
 const RE_STEPS = [10];      // relearning steps after a lapse
+const FINAL_PASS_START = 4;  // days left when the final review pass begins (Jan 6 for a Jan 10 exam)
+const REST_DAYS = 1;         // days before the exam kept free of reviews (Jan 9)
+const AIM_WINDOW = 4;        // days before the final pass when intervals start aiming at it
 const blank = () => ({ state: 'new', due: 0, ivl: 0, ease: 2.5, step: 0, reps: 0, lapses: 0, right: 0, wrong: 0, last: 0, lastOk: null });
 const getCard = k => S.cards[k] || blank();
 const card = k => S.cards[k] || (S.cards[k] = blank());
@@ -168,7 +171,14 @@ const card = k => S.cards[k] || (S.cards[k] = blank());
 function capIvl(d) {
   if (!S.settings.examMode) return d;
   const dl = daysLeft(); if (dl <= 0) return d;
-  // before the exam, keep every word cycling back: max interval ≈ a third of the time left
+  // reviewed during the final pass: next due on exam day, so it won't repeat
+  if (dl <= FINAL_PASS_START) return dl;
+  // close to the final pass: land the next review on a random day inside it
+  if (dl <= FINAL_PASS_START + AIM_WINDOW) {
+    const target = REST_DAYS + 1 + Math.floor(Math.random() * (FINAL_PASS_START - REST_DAYS));
+    return Math.max(1, Math.min(d, dl - target));
+  }
+  // earlier: keep every word cycling, max interval ≈ a third of the time left
   return Math.min(d, Math.max(1, Math.round(dl / 3)));
 }
 function schedule(c0, r, now = Date.now()) {
